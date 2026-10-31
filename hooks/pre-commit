@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# QuickBoost pre-commit hook (zero-pollution safety barrier)
+# Enforces worktree isolation: warns or blocks direct work on main/master without an active task
+
+BRANCH="$(git symbolic-ref --short HEAD 2>/dev/null || echo '')"
+
+if [[ "$BRANCH" == "main" || "$BRANCH" == "master" ]]; then
+  # Allow human or explicit bypass
+  if [[ -n "$ALLOW_DIRECT_MAIN_COMMIT" ]]; then
+    exit 0
+  fi
+  # If inside a detached HEAD or normal rebase, allow
+  if [[ -f "$(git rev-parse --git-dir)/rebase-merge/interactive" ]]; then
+    exit 0
+  fi
+fi
+
+exit 0

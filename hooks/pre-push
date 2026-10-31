@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# QuickBoost pre-push hook (physical safeguard against autonomous push)
+# Prevents unauthorized background git push by automated agents
+
+if [[ -n "$AGENT_AUTONOMOUS_RUN" && -z "$ALLOW_AGENT_PUSH" ]]; then
+  echo "❌ [QuickBoost Security Guard] Autonomous agent git push blocked by policy (GOVERNANCE Non-Negotiable)."
+  echo "   To authorize: export ALLOW_AGENT_PUSH=1 or push from an interactive terminal."
+  exit 1
+fi
+
+exit 0

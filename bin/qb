@@ -1,0 +1,372 @@
+#!/usr/bin/env python3
+"""
+qb — QuickBoost 跨设备/跨环境 Coding Agent 极速水合与门禁编排工具
+
+实现 ADR-V-091 & SOP-09 §3.8 规范：
+1. [doctor] 检查基础静态分析工具 (uv / ruff / git / diff-ratchet) 与权限
+2. [init] 零污染影子水合目标仓库 (core.hooksPath + .git/info/exclude + .qb/profile.json)
+3. [spawn] 自动化外置 Worktree (../wt-<id>) 隔离拉轨、依赖水合与 JIT 契约注入
+4. [check] 调度增量复杂度棘轮与地盘探针 (diff-ratchet) 验证
+5. [status] 报告活跃工作树与当前项目画像
+"""
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+from typing import Dict, List, Optional, Any, Tuple
+
+
+AGENTS_ROOT = os.path.expanduser("~/.agents")
+GLOBAL_HOOKS_DIR = os.path.join(AGENTS_ROOT, "hooks")
+GOVERNANCE_PATH = os.path.join(AGENTS_ROOT, "GOVERNANCE.md")
+DIFF_RATCHET_BIN = os.path.expanduser("~/.local/bin/diff-ratchet")
+SCRATCH_DIR = os.path.expanduser("~/.hermes/cache/scratch")
+
+
+def run_cmd(args: List[str], cwd: Optional[str] = None) -> Tuple[int, str, str]:
+    res = subprocess.run(args, cwd=cwd, capture_output=True, text=True)
+    return res.returncode, res.stdout, res.stderr
+
+
+def is_git_repo(path: str) -> bool:
+    rc, _, _ = run_cmd(["git", "rev-parse", "--is-inside-work-tree"], cwd=path)
+    return rc == 0
+
+
+def get_repo_root(path: str) -> Optional[str]:
+    rc, out, _ = run_cmd(["git", "rev-parse", "--show-toplevel"], cwd=path)
+    return out.strip() if rc == 0 else None
+
+
+# ==============================================================================
+# 1. DOCTOR
+# ==============================================================================
+def cmd_doctor(args: argparse.Namespace) -> int:
+    print("=== QuickBoost (qb) Doctor — 环境自检 ===")
+    checks = []
+
+    # 1. uv / ruff
+    uv_path = shutil.which("uv")
+    ruff_path = shutil.which("ruff") or os.path.expanduser("~/.local/bin/ruff")
+    if os.path.exists(ruff_path):
+        checks.append(("Ruff Static Linter", True, f"Found at {ruff_path}"))
+    else:
+        checks.append(("Ruff Static Linter", False, "Missing. Run: uv tool install ruff"))
+
+    # 2. git
+    git_path = shutil.which("git")
+    checks.append(("Git CLI", bool(git_path), git_path or "Missing"))
+
+    # 3. GOVERNANCE.md
+    gov_ok = os.path.isfile(GOVERNANCE_PATH)
+    checks.append(("Governance Constitution", gov_ok, GOVERNANCE_PATH if gov_ok else "Missing ~/.agents/GOVERNANCE.md"))
+
+    # 4. diff-ratchet
+    ratchet_ok = os.path.exists(DIFF_RATCHET_BIN) or bool(shutil.which("diff-ratchet"))
+    checks.append(("Diff-Ratchet Probe", ratchet_ok, DIFF_RATCHET_BIN if ratchet_ok else "Run: ln -sf <path> ~/.local/bin/diff-ratchet"))
+
+    # 5. scratch directory
+    os.makedirs(SCRATCH_DIR, exist_ok=True)
+    scratch_ok = os.access(SCRATCH_DIR, os.W_OK)
+    checks.append(("Ephemeral Scratch Sandbox", scratch_ok, SCRATCH_DIR))
+
+    all_pass = True
+    for name, ok, detail in checks:
+        icon = "✓" if ok else "✗"
+        status = "OK" if ok else "FAIL"
+        print(f"  [{icon}] {name:28} : {status} ({detail})")
+        if not ok:
+            all_pass = False
+
+    print("-----------------------------------------")
+    if all_pass:
+        print("✓ All runtime substrates ready. QuickBoost operational.")
+        return 0
+    else:
+        print("! Some components are missing. See recommendations above.")
+        return 1
+
+
+# ==============================================================================
+# 2. INIT
+# ==============================================================================
+def detect_oracle(repo_root: str) -> Dict[str, str]:
+    """嗅探项目语言并绑定缺省测试 Oracle。"""
+    if os.path.isfile(os.path.join(repo_root, "Cargo.toml")):
+        return {"language": "rust", "oracle": "cargo test", "paths": "src,tests"}
+    if os.path.isfile(os.path.join(repo_root, "pyproject.toml")) or os.path.isfile(os.path.join(repo_root, "requirements.txt")):
+        return {"language": "python", "oracle": "pytest -q", "paths": "src,tests"}
+    if os.path.isfile(os.path.join(repo_root, "package.json")):
+        return {"language": "typescript/node", "oracle": "npm test", "paths": "src,tests"}
+    if os.path.isfile(os.path.join(repo_root, "go.mod")):
+        return {"language": "go", "oracle": "go test ./...", "paths": "./..."}
+    return {"language": "generic", "oracle": "pytest -q", "paths": "src"}
+
+
+def cmd_init(args: argparse.Namespace) -> int:
+    target = os.path.abspath(args.repo or ".")
+    if not is_git_repo(target):
+        print(f"✗ Target directory {target} is not a git repository.")
+        return 1
+
+    repo_root = get_repo_root(target)
+    if not repo_root:
+        print("✗ Could not resolve git repository root.")
+        return 1
+
+    print(f"=== QuickBoost (qb) Init: {repo_root} ===")
+
+    # 1. 配置全局物理钩子 (core.hooksPath)
+    if os.path.isdir(GLOBAL_HOOKS_DIR):
+        run_cmd(["git", "config", "core.hooksPath", GLOBAL_HOOKS_DIR], cwd=repo_root)
+        print(f"  ✓ core.hooksPath -> {GLOBAL_HOOKS_DIR}")
+
+    # 2. 隐形忽略规则 (.git/info/exclude)
+    exclude_path = os.path.join(repo_root, ".git", "info", "exclude")
+    exclude_lines = [".qb/", ".qb/*", "AGENTS.md", "CLAUDE.md"]
+    existing_excludes = ""
+    if os.path.isfile(exclude_path):
+        with open(exclude_path, "r", encoding="utf-8") as f:
+            existing_excludes = f.read()
+
+    to_add = [line for line in exclude_lines if line not in existing_excludes]
+    if to_add:
+        with open(exclude_path, "a", encoding="utf-8") as f:
+            f.write("\n# QuickBoost Shadow Excludes\n" + "\n".join(to_add) + "\n")
+        print(f"  ✓ Added {len(to_add)} shadow excludes to .git/info/exclude (0 dirty files)")
+
+    # 3. 嗅探并生成项目画像 (.qb/profile.json)
+    qb_dir = os.path.join(repo_root, ".qb")
+    os.makedirs(qb_dir, exist_ok=True)
+    profile_info = detect_oracle(repo_root)
+    profile_data = {
+        "repo_name": os.path.basename(repo_root),
+        "repo_root": repo_root,
+        "language": profile_info["language"],
+        "unit_oracle": profile_info["oracle"],
+        "default_allowed_paths": profile_info["paths"],
+        "version": "1.0",
+    }
+    profile_file = os.path.join(qb_dir, "profile.json")
+    with open(profile_file, "w", encoding="utf-8") as f:
+        json.dump(profile_data, f, indent=2, ensure_ascii=False)
+    print(f"  ✓ Profile generated: {profile_file} (Language: {profile_info['language']})")
+
+    # 4. 创建隔离池目录
+    wt_pool_dir = os.path.abspath(os.path.join(repo_root, "..", f".wt-{os.path.basename(repo_root)}"))
+    os.makedirs(wt_pool_dir, exist_ok=True)
+    print(f"  ✓ Worktree pool directory ready: {wt_pool_dir}")
+
+    # 5. 校验 git status 保持纯净
+    rc, status_out, _ = run_cmd(["git", "status", "--porcelain"], cwd=repo_root)
+    if not status_out.strip():
+        print("  ✓ Working tree is 100% clean (zero scattered artifacts).")
+
+    print(f"✓ QuickBoost shadow hydration complete for {os.path.basename(repo_root)}.")
+    return 0
+
+
+# ==============================================================================
+# 3. SPAWN
+# ==============================================================================
+def read_jit_contract() -> str:
+    """从 GOVERNANCE.md §9.5 提取 5 行 JIT 编码交接硬契约。"""
+    default_contract = (
+        "【编码与交接硬契约（源自 GOVERNANCE.md，与 WorkBuddy 内核联动）】\n"
+        "1. 地盘与最小化：严守声明的 paths 地盘；只做被要求的事，严禁顺手重构或拆分地盘外/未授权的存量函数。\n"
+        "2. 结构与纯度：先定数据结构使非法状态不可表达；核心计算与状态流转写成纯函数，I/O 留置边界；地盘内同一决策只写一处。\n"
+        "3. 可证伪测试：修 Bug 须先复现见红再改；新增/修改逻辑的测试必须具备可证伪性（若将目标逻辑改为空返回/默认值，测试必须失败）。\n"
+        "4. 复杂度棘轮：新增函数圈复杂度 CC < 10；修改存量函数严控 ΔCC <= 0 且变更行 100% 覆盖。\n"
+        "5. 撞墙升级：遵循\"自查 2-3 轮仍卡住即停\"原则；若因旧设计缺陷无法在不越界重构的前提下满足上述契约，立即停止修改，在交接报告【未决问题】中提交《前提挑战与重构提案》，由主控移交 gpt-5.6-terra (xhigh) 或人类裁决。"
+    )
+    if not os.path.isfile(GOVERNANCE_PATH):
+        return default_contract
+    try:
+        with open(GOVERNANCE_PATH, "r", encoding="utf-8") as f:
+            content = f.read()
+        if "### 9.5 JIT Dispatch Contract" in content:
+            start = content.find("```text\n", content.find("### 9.5 JIT Dispatch Contract"))
+            if start != -1:
+                end = content.find("\n```", start + 8)
+                if end != -1:
+                    return content[start + 8 : end].strip()
+    except Exception:
+        pass
+    return default_contract
+
+
+def cmd_spawn(args: argparse.Namespace) -> int:
+    task_id = args.task_id.strip()
+    repo_root = get_repo_root(".")
+    if not repo_root:
+        print("✗ Could not resolve git repository root.")
+        return 1
+
+    # 1. 验证工作区是否干净
+    rc, status_out, _ = run_cmd(["git", "status", "--porcelain"], cwd=repo_root)
+    if status_out.strip():
+        print("✗ Cannot spawn worktree: main working tree has uncommitted changes.")
+        print(status_out)
+        return 1
+
+    # 2. 计算外置 worktree 路径
+    wt_path = os.path.abspath(os.path.join(repo_root, "..", f"wt-{task_id}"))
+    if os.path.exists(wt_path):
+        print(f"✗ Target worktree path already exists: {wt_path}")
+        return 1
+
+    # 3. 创建 worktree
+    branch_name = f"feat/{task_id}"
+    rc, out, err = run_cmd(["git", "worktree", "add", wt_path, "-b", branch_name], cwd=repo_root)
+    if rc != 0:
+        print(f"✗ git worktree add failed: {err}")
+        return 1
+
+    print(f"=== QuickBoost (qb) Spawn: {task_id} ===")
+    print(f"  ✓ Worktree created outside repo: {wt_path} (Branch: {branch_name})")
+
+    # 4. 依赖水合 (ln -s .venv / node_modules)
+    main_venv = os.path.join(repo_root, ".venv")
+    if os.path.isdir(main_venv):
+        wt_venv = os.path.join(wt_path, ".venv")
+        if not os.path.exists(wt_venv):
+            os.symlink(main_venv, wt_venv)
+            print("  ✓ Symlinked Python .venv into worktree.")
+
+    main_modules = os.path.join(repo_root, "node_modules")
+    if os.path.isdir(main_modules):
+        wt_modules = os.path.join(wt_path, "node_modules")
+        if not os.path.exists(wt_modules):
+            os.symlink(main_modules, wt_modules)
+            print("  ✓ Symlinked node_modules into worktree.")
+
+    # 5. 注入 TASK_BRIEF.md
+    allowed_paths = args.paths or "src,tests"
+    risk_tier = args.tier or "T1"
+    summary = args.summary or f"Implementation for task {task_id}"
+    rc, base_sha, _ = run_cmd(["git", "rev-parse", "HEAD"], cwd=repo_root)
+    base_sha = base_sha.strip()
+
+    jit_contract = read_jit_contract()
+    brief_content = f"""# TASK_BRIEF — {task_id}
+
+- **Task ID**: `{task_id}`
+- **Risk Tier**: `{risk_tier}`
+- **Base Commit**: `{base_sha}`
+- **Allowed Paths**: `{allowed_paths}`
+- **Summary**: {summary}
+
+---
+
+## JIT 编码交接硬契约 (§9.5)
+```text
+{jit_contract}
+```
+
+---
+*Generated by QuickBoost (qb). Complete work inside this worktree only; do NOT edit the main ledger directly.*
+"""
+    wt_qb_dir = os.path.join(wt_path, ".qb")
+    os.makedirs(wt_qb_dir, exist_ok=True)
+    brief_path = os.path.join(wt_qb_dir, "TASK_BRIEF.md")
+    with open(brief_path, "w", encoding="utf-8") as f:
+        f.write(brief_content)
+
+    print(f"  ✓ Injected task brief & JIT contract: {brief_path}")
+    print(f"\n[Ready to Dispatch]")
+    print(f"cd {wt_path} && diff-ratchet --repo . --allowed-paths {allowed_paths}")
+    return 0
+
+
+# ==============================================================================
+# 4. CHECK
+# ==============================================================================
+def cmd_check(args: argparse.Namespace) -> int:
+    cmd = ["diff-ratchet", "--repo", args.repo or "."]
+    if args.allowed_paths:
+        cmd.extend(["--allowed-paths", args.allowed_paths])
+    if args.base:
+        cmd.extend(["--base", args.base])
+    if args.json:
+        cmd.append("--json")
+    if args.explain:
+        cmd.append("--explain")
+
+    res = subprocess.run(cmd)
+    return res.returncode
+
+
+# ==============================================================================
+# 5. STATUS
+# ==============================================================================
+def cmd_status(args: argparse.Namespace) -> int:
+    repo_root = get_repo_root(".")
+    if not repo_root:
+        print("✗ Not a git repository.")
+        return 1
+
+    print(f"=== QuickBoost (qb) Status: {os.path.basename(repo_root)} ===")
+    rc, out, _ = run_cmd(["git", "worktree", "list"], cwd=repo_root)
+    print("Worktrees:")
+    for line in out.strip().splitlines():
+        print(f"  {line}")
+
+    profile_file = os.path.join(repo_root, ".qb", "profile.json")
+    if os.path.isfile(profile_file):
+        with open(profile_file, "r", encoding="utf-8") as f:
+            p = json.load(f)
+        print(f"\nProfile: Language={p.get('language')}, Oracle={p.get('unit_oracle')}, AllowedPaths={p.get('default_allowed_paths')}")
+    return 0
+
+
+# ==============================================================================
+# MAIN CLI
+# ==============================================================================
+def main():
+    parser = argparse.ArgumentParser(description="QuickBoost (qb) — Coding Agent 极速水合与门禁编排工具")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    # doctor
+    subparsers.add_parser("doctor", help="检查运行时基座与工具依赖")
+
+    # init
+    p_init = subparsers.add_parser("init", help="零污染影子水合目标仓库")
+    p_init.add_argument("--repo", default=".", help="目标仓库路径")
+
+    # spawn
+    p_spawn = subparsers.add_parser("spawn", help="外置 Worktree 拉轨与 JIT 契约注入")
+    p_spawn.add_argument("task_id", help="任务 ID (如 T-001 或 W-01)")
+    p_spawn.add_argument("--tier", choices=["T0", "T1", "T2"], default="T1", help="风险分层 (默认 T1)")
+    p_spawn.add_argument("--paths", help="声明的地盘路径白名单 (如 src/core,tests)")
+    p_spawn.add_argument("--summary", help="任务一句话目标摘要")
+
+    # check
+    p_check = subparsers.add_parser("check", help="调度 diff-ratchet 执行增量门禁校验")
+    p_check.add_argument("--repo", default=".", help="目标仓库路径")
+    p_check.add_argument("--base", help="基准 Git 引用 (默认 HEAD)")
+    p_check.add_argument("--allowed-paths", help="地盘路径白名单")
+    p_check.add_argument("--json", action="store_true", help="JSON 输出")
+    p_check.add_argument("--explain", action="store_true", help="处方笺式诊断说明")
+
+    # status
+    subparsers.add_parser("status", help="查看活跃工作树与项目画像")
+
+    args = parser.parse_args()
+
+    if args.command == "doctor":
+        sys.exit(cmd_doctor(args))
+    elif args.command == "init":
+        sys.exit(cmd_init(args))
+    elif args.command == "spawn":
+        sys.exit(cmd_spawn(args))
+    elif args.command == "check":
+        sys.exit(cmd_check(args))
+    elif args.command == "status":
+        sys.exit(cmd_status(args))
+
+
+if __name__ == "__main__":
+    main()
