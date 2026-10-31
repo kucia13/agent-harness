@@ -203,6 +203,19 @@ Skipping this is the most common reason "the lane cannot even run the tests".
 2. `git status --porcelain -uall` in the main tree — clean, or every dirty path explicitly classified.
 3. Exactly one new ledger record, written from the main tree; if any changed path is outside the repo root, it must carry `target_baseline` (R12).
 
+### 9.5 JIT Dispatch Contract for Coding Agents (编码与交接硬契约)
+
+When dispatching coding tasks to external lanes (e.g. `cbc-run`, `claude`, `codex` in `../wt-<task_id>`), the dispatcher (Hermes/Lead) MUST append the following 5-line contract verbatim at the end of the prompt payload to exploit recency bias and enforce strict engineering hygiene without bloating static configs:
+
+```text
+【编码与交接硬契约（源自 GOVERNANCE.md，与 WorkBuddy 内核联动）】
+1. 地盘与最小化：严守声明的 paths 地盘；只做被要求的事，严禁顺手重构或拆分地盘外/未授权的存量函数。
+2. 结构与纯度：先定数据结构使非法状态不可表达；核心计算与状态流转写成纯函数，I/O 留置边界；地盘内同一决策只写一处。
+3. 可证伪测试：修 Bug 须先复现见红再改；新增/修改逻辑的测试必须具备可证伪性（若将目标逻辑改为空返回/默认值，测试必须失败）。
+4. 复杂度棘轮：新增函数圈复杂度 CC < 10；修改存量函数严控 ΔCC <= 0 且变更行 100% 覆盖。
+5. 撞墙升级：遵循"自查 2-3 轮仍卡住即停"原则；若因旧设计缺陷无法在不越界重构的前提下满足上述契约，立即停止修改，在交接报告【未决问题】中提交《前提挑战与重构提案》，由主控移交 gpt-5.6-terra (xhigh) 或人类裁决。
+```
+
 ---
 
 <!-- codebase-memory-mcp:start -->
