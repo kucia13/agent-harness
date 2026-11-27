@@ -22,9 +22,19 @@ mkdir -p "$AGENT_SKILLS_DIR"
 # 2. Synchronize Governance Rulebook links
 echo "📄 Syncing Governance Rulebook links..."
 
-# Gemini/Antigravity
-ln -sfn "$GOVERNANCE_FILE" "$HOME/.gemini/GEMINI.md"
-echo "  - Link created: ~/.gemini/GEMINI.md -> $GOVERNANCE_FILE"
+# Gemini/Antigravity (use @ reference instead of symlink to prevent magpie overwrite penetration; D-2)
+GEMINI_MD="$HOME/.gemini/GEMINI.md"
+if [ -L "$GEMINI_MD" ]; then
+  rm -f "$GEMINI_MD"
+  printf "@~/.agents/GOVERNANCE.md\n@~/.agents/pstack-models.md\n" > "$GEMINI_MD"
+  echo "  - Converted ~/.gemini/GEMINI.md from symlink to @ reference"
+elif [ ! -f "$GEMINI_MD" ]; then
+  mkdir -p "$(dirname "$GEMINI_MD")"
+  printf "@~/.agents/GOVERNANCE.md\n@~/.agents/pstack-models.md\n" > "$GEMINI_MD"
+  echo "  - Created ~/.gemini/GEMINI.md with @ references"
+else
+  echo "  - ~/.gemini/GEMINI.md already exists as regular file (preserved)"
+fi
 
 # Claude Code
 CLAUDE_MD="$HOME/.claude/CLAUDE.md"
@@ -53,6 +63,16 @@ else
   echo "  - Created ~/.codex/AGENTS.md referencing GOVERNANCE.md"
 fi
 
+# Hermes
+HERMES_SOUL="$HOME/.hermes/SOUL.md"
+if [ -f "$HERMES_SOUL" ]; then
+  if ! grep -q "GOVERNANCE.md" "$HERMES_SOUL"; then
+    echo "  - [WARNING] Hermes SOUL.md missing GOVERNANCE.md reference! Check ~/.hermes/SOUL.md"
+  else
+    echo "  - Hermes SOUL.md is correctly aligned with GOVERNANCE.md."
+  fi
+fi
+
 # 3. Synchronize Skills from Repositories
 echo "⚙️  Syncing agent skills..."
 
@@ -65,6 +85,49 @@ link_skill() {
     echo "  [Skills] Linked: $skill_name"
   fi
 }
+
+# Sync core pstack quality skills across all active harnesses (ADR-V-098/099 visibility fix)
+PSTACK_SKILLS_DIR="$HOME/.agents/vendor/pstack/skills"
+if [ -d "$PSTACK_SKILLS_DIR" ]; then
+  PSTACK_CORE_SKILLS=(
+    poteto-mode setup-pstack create-verification-skill maintain-verification-skill
+    interrogate arena blast-radius ketchup ketchup-video
+    no-comments unslop tdd statechart create-formal-verification-skill
+  )
+  HARNESS_SKILL_DIRS=(
+    "$HOME/.claude/skills"
+    "$HOME/.codex/skills"
+    "$HOME/.codebuddy/skills"
+    "$HOME/.workbuddy/skills"
+    "$HOME/.workbuddy-ai/skills"
+    "$HOME/.hermes/skills/software-development"
+    "$HOME/.gemini/config/skills"
+    "$HOME/.gemini/skills"
+  )
+  for sname in "${PSTACK_CORE_SKILLS[@]}"; do
+    src="$PSTACK_SKILLS_DIR/$sname"
+    if [ -d "$src" ] && [ -f "$src/SKILL.md" ]; then
+      link_skill "$src" "$sname"
+      for hdir in "${HARNESS_SKILL_DIRS[@]}"; do
+        mkdir -p "$hdir"
+        ln -sfn "$src" "$hdir/$sname"
+      done
+    fi
+  done
+  echo "  [Skills] Synced ${#PSTACK_CORE_SKILLS[@]} core pstack skills across ${#HARNESS_SKILL_DIRS[@]} harness skill dirs"
+fi
+
+# Sync WorkBuddy skills (run-loop)
+if [ -d "$HOME/.workbuddy/skills" ]; then
+  for skill_path in "$HOME/.workbuddy/skills"/*; do
+    if [ -d "$skill_path" ]; then
+      name=$(basename "$skill_path")
+      link_skill "$skill_path" "$name"
+      mkdir -p "$HOME/.hermes/skills/software-development"
+      ln -sfn "$skill_path" "$HOME/.hermes/skills/software-development/$name"
+    fi
+  done
+fi
 
 # Sync Superpowers skills
 if [ -d "$HOME/.codex/superpowers/skills" ]; then

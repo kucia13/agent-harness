@@ -5,3 +5,6 @@
 # Editor
 *.swp
 *~
+# Local machine overrides & backups
+*.local.yaml
+*.bak.*

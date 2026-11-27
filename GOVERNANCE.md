@@ -81,8 +81,8 @@ The agent **MUST STOP and request explicit user confirmation** before executing 
 ## 5. Process Governance (Codex Workflow)
 
 ### Execution Defaults
-* Default to **no commit / no push**.
-* If a commit is requested, create a new branch first unless told otherwise.
+* **Decouple Local Commit from Remote Push (Anti-Drift Rule)**: Default to **local commit on the active task branch** once the deterministic test oracle and independent H3 verifier PASS (100% reversible locally; prevents uncommitted WIP pileup, `unattributed` bloat, and stash data loss). **NEVER run `git push` without explicit human confirmation** (see §2).
+* For new tasks in a clean repo, create a task branch or external worktree (`../wt-<task_id>`) before committing unless instructed otherwise.
 * **Plan Mode Triggers**: For simple tasks, execute directly. For tasks involving multi-file edits (≥ 3 files), architecture decisions, or unknown root causes, activate **Plan Mode** first.
 
 ### Required Flow For Code Tasks
@@ -208,13 +208,62 @@ Skipping this is the most common reason "the lane cannot even run the tests".
 When dispatching coding tasks to external lanes (e.g. `cbc-run`, `claude`, `codex` in `../wt-<task_id>`), the dispatcher (Hermes/Lead) MUST append the following 5-line contract verbatim at the end of the prompt payload to exploit recency bias and enforce strict engineering hygiene without bloating static configs:
 
 ```text
-【编码与交接硬契约（源自 GOVERNANCE.md，与 WorkBuddy 内核联动）】
+【编码与交接硬契约（源自 GOVERNANCE.md，与 WorkBuddy/pstack 内核联动）】
 1. 地盘与最小化：严守声明的 paths 地盘；只做被要求的事，严禁顺手重构或拆分地盘外/未授权的存量函数。
-2. 结构与纯度：先定数据结构使非法状态不可表达；核心计算与状态流转写成纯函数，I/O 留置边界；地盘内同一决策只写一处。
-3. 可证伪测试：修 Bug 须先复现见红再改；新增/修改逻辑的测试必须具备可证伪性（若将目标逻辑改为空返回/默认值，测试必须失败）。
-4. 复杂度棘轮：新增函数圈复杂度 CC < 10；修改存量函数严控 ΔCC <= 0 且变更行 100% 覆盖。
-5. 撞墙升级：遵循"自查 2-3 轮仍卡住即停"原则；若因旧设计缺陷无法在不越界重构的前提下满足上述契约，立即停止修改，在交接报告【未决问题】中提交《前提挑战与重构提案》，由主控移交 gpt-5.6-terra (xhigh) 或人类裁决。
+2. 结构与禁废话注释：先定数据结构使非法状态不可表达；核心计算写成纯函数，I/O 留置边界；严禁解释性废话注释（/no-comments），凡"请勿删除"约束须转为单测/类型/Lint。
+3. 可证伪测试与证据包 (Review Proof, Not Code)：修 Bug 须先复现见红再改；测试必须具备可证伪性；UI/产线变更须附 Playwright/截图或 /ketchup-video 字幕录像，功能变更同步更新 features/*.md。
+4. 复杂度棘轮与实跑对抗：新增函数圈复杂度 CC < 10，修改存量函数 ΔCC <= 0；T1/T2 交卷须经独立 Checker (opc-review 或 /interrogate) 实跑证伪，严禁 hy3 承担编码角色 (REJ-MODEL-01)。
+5. 撞墙升级与人话翻译：自查 2-3 轮仍卡住或命中 T2 人工门禁即停；严禁向人类抛裸 diff，须在交接报告【未决问题】中翻译为「业务影响 + 选项 A/B + 推荐项 + 回滚成本」。
 ```
+
+---
+
+## 10. Multi-Model Collaborative Base & Deterministic Governance (多模型协同基座与确定性治理)
+
+Following the 2026-11-06 empirical validation (Argon 4 & Maker ≠ Checker loop audit), all developer agents and orchestrators MUST comply with the following four base governance rules:
+
+### 10.1 异构制衡与 HOLD 熔断铁律 (Heterogeneous Maker ≠ Checker Veto)
+* **适用场景**：任何涉及核心计算公式、风控边界、持久化 Schema 变更或跨模块架构演进的任务。
+* **硬红线约束**：
+  1. **禁止自编自审**：提案方与编码方（Maker）严禁自审结项，必须由独立异构审查模型（Checker）执行对抗式证伪。
+  2. **HOLD 物理挂起**：一旦 Checker 签发 `HOLD` 裁决，编排中枢必须立即熔断下游编码派单，直至修正方案写入 ADR 定桩并获 `PASS` 签发。
+
+### 10.2 非确定性 AI 推理与确定性引擎的快照隔离律 (Snapshot Airgap Law)
+* **适用场景**：将 LLM 研判、非结构化文本解析或外部动态信号接入核心计算链（`rules/`）与执行链（`portfolio/`）的所有场景。
+* **硬红线约束**：
+  1. **同步运行期零外部依赖**：核心同步计算与交易路径严禁直接调用 LLM 或依赖网络 I/O（必须 100% 离线确定性通过单测）。
+  2. **异步编译与原子快照**：AI 产出必须在异步期坍缩为强类型、带数值钳制与**受控枚举字典（Controlled Enum，严禁自由文本 Tag 作为聚合 Key 导致分桶逃逸）**的本地快照（经 FileLock 原子持久化）。
+  3. **三态门控防冷启动死锁**：数据缺失时必须进入 `UNASSESSED -> PROBATION`（窄沙盒试探上限，多余权重沉淀为缓冲）状态机，严禁二元裸奔（Fail-open）或全量熔断（Fail-closed）。
+
+### 10.3 双环测试分流门禁 (Inner/Outer Loop Test Split)
+* **适用场景**：编码智能体日常迭代微循环（Inner Loop）与任务单关闭归档（Outer Loop）。
+* **硬红线约束**：
+  1. **内环定向极速反馈**：编码微循环内禁止反复运行全量测试套件（避免近 1 分钟长等待拖垮吞吐或诱发超时），必须仅针对变更模块执行定向单测与依赖静态检查（耗时预算 < 3s）。
+  2. **外环唯一全量回归**：全仓 `--offline` 全量测试仅在结项封存前（Outer Loop）强制跑一次，凭物理退出码（Exit Code 0）与单测计数严格递增放行。
+
+### 10.4 权威逻辑寻址与原子封存契约 (Canonical Path & Atomic Seal)
+* **适用场景**：跨项目仓库、治理蓝图与知识库的多仓文件读写及任务收尾归档。
+* **硬红线约束**：
+  1. **禁止凭记忆硬编码路径**：跨仓派单必须通过工作区注册表或权威逻辑前缀解析并前置校验文件真实存在（`stat`），根绝路径拼写漂移引发的 `[FILE NOT FOUND]`。
+  2. **收尾事务原子化**：结项归档（代码单测校验 + Review 报告落盘 + Vault ADR 账本时间戳同步）必须由单一幂等脚本或原子流水线单步闭环，严禁留存跨仓台账时间漂移与半提交（Partial Commit）隐患。
+
+### 10.5 证据驱动质量门与 `pstack` 技能联动 (Proof-Driven Coding Gate & `pstack` Integration)
+* **来源与挂载**：承接 Lauren Tan (`@poteto`) *"All Code Is Slop (Except Mine)"* 与开源库 `https://github.com/backnotprop/pstack` (`HEAD 74bcc61bd216`)，本机固定挂载于 `~/.agents/vendor/pstack`，57 项技能软链于 `~/.agents/skills/`，OPC 角色模型梯队由 `agent-matrix/scripts/apply-routing-mode.py` 自动同步至 `~/.agents/pstack-models.md`。
+* **硬红线约束**：
+  1. **决策门与代码门分离 (Review Proof, Not Code)**：人类仅在决策门（Decision Gate）审阅业务方向与「选项 A/B + 推荐项 + 回滚成本」；代码门（Code Gate）由异构 Checker（`antigravity/gemini-4-argon` / `gemini-4-hydrogen` / `claude-sonnet-5-5`）基于真实运行证据（Oracle 退出码、`/interrogate` 实跑复现、Playwright/CDP 截图或 `/ketchup-video` 字幕 MP4）闭环，严禁向人类倾倒未翻译的千行裸 diff。
+  2. **五大核心原语按需调用**：
+     - `/create-verification-skill` & `/maintain-verification-skill`：访谈代码库生成 `features/*.md` 功能地图与端到端自证脚本；
+     - `/interrogate`：在独立工作树派生多模型红队实跑证伪（无实跑复现命令的评论一律丢弃）；
+     - `/ketchup-video` & `/visual-parity`：生成带底部烧录短字幕的无声横屏 MP4 走查录像或像素级 UI 比对；
+     - `/no-comments` (`comment-sicko`) & `/unslop`：清除解释性废话注释，将约束性注释转化为单测/类型/Lint；
+     - `/statechart`：对核心状态机编译 TLA+ -> Mermaid 状态图并标注非法路径。
+  3. **OPC 三支柱模型分配铁律**：严格遵循 `~/.agents/pstack-models.md` 与 `agent-matrix/configs/routing-policy.yaml`（支柱一：AA Top-30 能力准入，永禁 `hy3` 承担编码角色 `REJ-MODEL-01`；支柱二：7d 临期包与免费达标池优先；支柱三：忙时〔工作日 09:00–12:00、14:00–18:00 CST〕优先 `glm-5.3-flash`/`mimo-v2.6-pro`，闲时优先 `deepseek-v4.1-flash`，`hy4free` 不入忙闲梯队；限时免费 `hy4flash-free` 至 `2026-11-30` 到期自动退出）。
+
+### 10.6 证据三层口径与失败五类分流 (Evidence Layering & Failure Classification)
+* **来源**：2026-11-24 双向基座合流（吸收自 `D:\variational-v1\AGENTS.md` §20.7–§20.8）。
+* **硬红线约束**：
+  1. **证据三层声明，禁止跨层夸大**：任何「不变量/契约已验证」结论必须明确标注所属层——① **Model / invariant**（离线单测与性质测试成立）；② **Production semantics equivalence**（生产代码与模型在同状态下语义等价）；③ **Runtime evidence**（真实运行进程的埋点/账本实证）。严禁仅凭离线单测宣称「系统级已生效」。
+  2. **失败先五类分流，再动生产代码**：测试或探针变红时，禁止条件反射式修改被测生产代码；必须先归类为 `production defect` / `model defect` / `test expectation defect` / `environment defect` / `evidence gap`，**仅 `production defect` 允许修改运行时生产代码**，其余按对应层修模型/断言/环境或登记债务。
 
 ---
 

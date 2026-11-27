@@ -1,18 +1,158 @@
 #!/usr/bin/env bash
-# QuickBoost pre-commit hook (zero-pollution safety barrier)
-# Enforces worktree isolation: warns or blocks direct work on main/master without an active task
+# Global fail-closed pre-commit security & hygiene guard (~/.agents/hooks/pre-commit)
+# Installed via: git config --global core.hooksPath ~/.agents/hooks
+# Emergency human-only override: ALLOW_UNSAFE_COMMIT=1 git commit ...
 
-BRANCH="$(git symbolic-ref --short HEAD 2>/dev/null || echo '')"
+set -euo pipefail
 
-if [[ "$BRANCH" == "main" || "$BRANCH" == "master" ]]; then
-  # Allow human or explicit bypass
-  if [[ -n "$ALLOW_DIRECT_MAIN_COMMIT" ]]; then
-    exit 0
+if [[ -n "${ALLOW_UNSAFE_COMMIT:-}" ]]; then
+  exit 0
+fi
+
+# Collect staged added/copied/modified/renamed/typechanged file paths (NUL-safe, quotepath-safe)
+STAGED_FILES=()
+while IFS= read -r -d '' f; do
+  STAGED_FILES+=("$f")
+done < <(git -c core.quotepath=false diff --cached --no-ext-diff --no-color --name-only --diff-filter=ACMRT -z)
+
+if [[ ${#STAGED_FILES[@]} -eq 0 ]]; then
+  exit 0
+fi
+
+ERRORS=()
+HAS_NON_TEST_PY=0
+
+for f in "${STAGED_FILES[@]}"; do
+  base="$(basename -- "$f")"
+  # Exempt explicit templates/examples from Check #1 ([SECRET-FILE]) ONLY — still scan Check #2 ([SECRET-LEAK]/[WECHAT-TOKEN])
+  is_template=0
+  if [[ "$base" == *.example || "$base" == *.sample || "$base" == *.template ]]; then
+    is_template=1
   fi
-  # If inside a detached HEAD or normal rebase, allow
-  if [[ -f "$(git rev-parse --git-dir)/rebase-merge/interactive" ]]; then
-    exit 0
+  is_fixture=0
+  is_test=0
+  is_doc=0
+  case "$f" in
+    fixtures/*|*/fixtures/*)
+      is_fixture=1
+      is_test=1
+      ;;
+    tests/*|*/tests/*)
+      is_test=1
+      ;;
+    docs/*|*/docs/*|plans/*|*/plans/*)
+      is_doc=1
+      ;;
+  esac
+  if [[ $is_test -eq 0 ]]; then
+    case "$base" in
+      test_*.py|*_test.py)
+        is_test=1
+        ;;
+    esac
   fi
+  if [[ $is_doc -eq 0 && "$base" == *.md ]]; then
+    is_doc=1
+  fi
+
+  # 1. Block staged secret files (.env, .env.*, *.pem, *.key) everywhere outside fixtures/ (exempting *.example/*.sample/*.template)
+  if [[ $is_fixture -eq 0 && $is_template -eq 0 ]]; then
+    if [[ "$base" == ".env" || "$base" == .env.* || "$base" == *.pem || "$base" == *.key ]]; then
+      ERRORS+=("[SECRET-FILE] Refusing to commit sensitive file: $f")
+      continue
+    fi
+  fi
+
+  # Skip symlinks (mode 120000), submodules (mode 160000), and truly binary staged blobs (literal-pathspecs prevents glob/magic expansion)
+  staged_mode="$(git --literal-pathspecs -c core.quotepath=false ls-files -s -- "$f" | LC_ALL=C awk 'NR==1 {print $1}' || true)"
+  if [[ "$staged_mode" == "120000" || "$staged_mode" == "160000" ]]; then
+    continue
+  fi
+  is_binary_to_text=0
+  numstat_line="$(git --literal-pathspecs -c core.quotepath=false diff --cached --no-ext-diff --no-color --numstat -- "$f" || true)"
+  if printf '%s\n' "$numstat_line" | LC_ALL=C awk '$1 == "-" || $2 == "-" {found=1} END {exit (found ? 0 : 1)}'; then
+    # Git reports binary numstat when EITHER old or new blob is binary (including binary->text overwrites).
+    # Inspect the staged blob itself: if it contains NO NUL byte, treat it as text and scan the full staged blob.
+    if git show ":$f" 2>/dev/null | python3 -c 'import sys; sys.exit(1 if b"\x00" in sys.stdin.buffer.read() else 0)'; then
+      is_binary_to_text=1
+    else
+      continue
+    fi
+  fi
+
+  # Detect Python files including extensionless scripts with ^#!.*python shebang on line 1 of staged blob
+  is_py=0
+  if [[ "$f" == *.py ]]; then
+    is_py=1
+  elif [[ $is_test -eq 0 && $is_doc -eq 0 ]]; then
+    first_line=""
+    IFS= read -r first_line < <(git show ":$f" 2>/dev/null) || true
+    if printf '%s\n' "$first_line" | LC_ALL=C /usr/bin/grep -E '^#!.*python' >/dev/null; then
+      is_py=1
+    fi
+  fi
+
+  # Track non-test/non-doc Python edits BEFORE added_lines check (so deletion-only edits still run AST ratchet)
+  if [[ $is_test -eq 0 && $is_doc -eq 0 && $is_py -eq 1 ]]; then
+    HAS_NON_TEST_PY=1
+  fi
+
+  if [[ $is_binary_to_text -eq 1 ]]; then
+    added_lines="$(git show ":$f" 2>/dev/null || true)"
+  else
+    added_lines="$(git --literal-pathspecs -c core.quotepath=false diff --cached --no-ext-diff --no-color -U0 -- "$f" | LC_ALL=C awk '/^diff --/{h=0; next} /^@@ /{h=1; next} h && /^\+/' || true)"
+  fi
+  if [[ -z "$added_lines" ]]; then
+    continue
+  fi
+
+  # 2. Block high-confidence plaintext secrets & WeChat MP session tokens everywhere outside tests/fixtures (including docs/, *.md, *.example)
+  if [[ $is_test -eq 0 ]]; then
+    if printf '%s\n' "$added_lines" | LC_ALL=C /usr/bin/grep -E 'sk-(proj-|ant-api[0-9]{2}-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}|sk_(live|test)_[A-Za-z0-9]{16,}|ghp_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----' >/dev/null; then
+      ERRORS+=("[SECRET-LEAK] High-confidence secret/private key detected in staged diff: $f")
+    fi
+    if printf '%s\n' "$added_lines" | LC_ALL=C /usr/bin/grep -E 'mp\.weixin\.qq\.com[^[:space:]"'\'']*token=[0-9]{8,}' >/dev/null; then
+      ERRORS+=("[WECHAT-TOKEN] WeChat MP session token= detected in staged diff: $f (strip token= before committing)")
+    fi
+  fi
+
+  # 3. Block NEW CERT_NONE / _create_unverified_context / verify=False in non-test Python files (including extensionless Python scripts)
+  if [[ $is_test -eq 0 && $is_doc -eq 0 && $is_py -eq 1 ]]; then
+    bad_tls="$(printf '%s\n' "$added_lines" | LC_ALL=C tr '\r' '\n' | LC_ALL=C /usr/bin/grep -E '(^|[^A-Za-z0-9_])CERT_NONE([^A-Za-z0-9_]|$)|(^|[^A-Za-z0-9_])_create_unverified_context([^A-Za-z0-9_]|$)|verify[[:space:]]*=[[:space:]]*False' | LC_ALL=C /usr/bin/grep -v 'allow-insecure-tls' || true)"
+    if [[ -n "$bad_tls" ]]; then
+      ERRORS+=("[INSECURE-TLS] Disabling TLS verification detected in $f (add '# allow-insecure-tls' only with explicit justification)")
+    fi
+  fi
+done
+
+# 4. Run diff-scoped AST slop ratchet (fail-closed if ratchet script is missing)
+# Note: Only skip inside ephemeral pytest temp directories unless PRE_COMMIT_ENFORCE_IN_PYTEST=1,
+# so unrelated unit tests committing synthetic patch fragments/broken fixtures to tmp_path are not disrupted.
+SLOP_RATCHET="${CODING_SLOP_RATCHET:-/Users/kucia/Documents/Playground/agent-matrix/scripts/check_coding_slop_ratchet.py}"
+REPO_TOP="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+SKIP_SLOP_FOR_PYTEST_TMP=0
+if [[ -n "${PYTEST_CURRENT_TEST:-}" && -z "${PRE_COMMIT_ENFORCE_IN_PYTEST:-}" ]]; then
+  case "$REPO_TOP" in
+    /tmp/*|/private/tmp/*|/var/folders/*|/private/var/folders/*)
+      SKIP_SLOP_FOR_PYTEST_TMP=1
+      ;;
+  esac
+fi
+if [[ $HAS_NON_TEST_PY -eq 1 && $SKIP_SLOP_FOR_PYTEST_TMP -eq 0 ]]; then
+  if [[ ! -f "$SLOP_RATCHET" ]]; then
+    ERRORS+=("[AST-SLOP-RATCHET] Missing ratchet script (fail-closed): $SLOP_RATCHET")
+  elif ! slop_out="$(python3 "$SLOP_RATCHET" --staged --skip-tests-docs 2>&1)"; then
+    ERRORS+=("[AST-SLOP-RATCHET] $slop_out")
+  fi
+fi
+
+if [[ ${#ERRORS[@]} -gt 0 ]]; then
+  echo "❌ [pre-commit guard] Commit blocked by global security & hygiene rules:" >&2
+  for e in "${ERRORS[@]}"; do
+    echo "   - $e" >&2
+  done
+  echo "   (Fix the issue before committing. Human emergency override: ALLOW_UNSAFE_COMMIT=1)" >&2
+  exit 1
 fi
 
 exit 0
