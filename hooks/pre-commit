@@ -155,4 +155,265 @@ if [[ ${#ERRORS[@]} -gt 0 ]]; then
   exit 1
 fi
 
-exit 0
+: # was `exit 0` — replaced so managed fragments run after success
+# >>> diff-hunk-lint (managed block — do not edit by hand) >>>
+# Diff-hunk scoped lint gate — pre-commit fragment.
+#
+# Blocks a commit only when the staged diff ADDS/MODIFIES a line that carries a
+# high-signal diagnostic (F821, F811, B905, E9, S301/S307/S506/S105/S108).
+# Legacy warnings on untouched lines stay invisible: that is the whole point of
+# a hunk-scoped gate, and it is what makes this hook safe to enable repo-wide.
+#
+# FAIL-CLOSED by design. Every path that cannot produce a trustworthy verdict
+# rejects the commit: missing lint script, unusable base ref, staged content that
+# no longer matches the working tree. A silent skip here would turn the gate into
+# decoration.
+#
+# INSTALLABLE TWO WAYS, both supported by this same file:
+#   * copied verbatim as a hook  -> rejected commit exits 1, clean commit exits 0
+#   * inlined into a shared hook -> rejection exits 1, success FALLS THROUGH so
+#     later checks in the same hook still run (never `exit 0` mid-hook)
+#
+# Path resolution order (first hit wins):
+#   1. $DIFF_HUNK_LINT                                        (explicit override)
+#   2. <repo-root>/../agent-matrix/scripts/diff_hunk_lint.py   (canonical)
+#   3. <repo-root>/scripts/diff_hunk_lint.py                   (repo-local, worktrees)
+#
+# Installed into a global hook file by scripts/install_precommit_fragment.sh.
+#
+# NO top-level `set -u` (and no top-level anything that changes shell options):
+# this file is inlined into a shared hook, so a top-level option would silently
+# apply to every check that runs after the block. The subshell owns its own
+# option state — scope it there instead.
+
+# The gate reads the *working tree* (that is what diff_hunk_lint.py diffs), while
+# the commit content lives in the index. Those two must agree or the tool cannot
+# see what is actually being committed — so a divergence is rejected, not ignored.
+_diff_hunk_lint_gate() (
+    set -u
+    # Windows: `python3` is usually the Microsoft Store stub (exit 9009 / a
+    # Store popup). Probe a real interpreter, prefer `python` first so the stub
+    # is never even launched. PYTHON=<path> overrides.
+    py=""
+    for cand in "${PYTHON:-}" python python3; do
+        [ -n "$cand" ] || continue
+        if command -v "$cand" >/dev/null 2>&1 \
+            && "$cand" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 8) else 1)' >/dev/null 2>&1; then
+            py=$cand
+            break
+        fi
+    done
+    if [ -z "$py" ]; then
+        echo "diff-hunk-lint: no usable python 3.8+ (set PYTHON=<path>) — fail-closed, commit blocked." >&2
+        return 1
+    fi
+    staged_py=$(git diff --cached --name-only --diff-filter=ACMR -- '*.py' 2>/dev/null) || {
+        echo "diff-hunk-lint: cannot read the index — fail-closed, commit blocked." >&2
+        return 1
+    }
+    # Nothing to check unless Python sources are staged. Return (not exit): a
+    # shared hook must keep running its other checks.
+    [ -z "$staged_py" ] && return 0
+
+    root=$(git rev-parse --show-toplevel 2>/dev/null) || {
+        echo "diff-hunk-lint: not inside a git repository — fail-closed, commit blocked." >&2
+        return 1
+    }
+    [ -n "$root" ] || {
+        echo "diff-hunk-lint: empty repository root — fail-closed, commit blocked." >&2
+        return 1
+    }
+    cd "$root" || {
+        echo "diff-hunk-lint: cannot enter repository root '$root' — fail-closed, commit blocked." >&2
+        return 1
+    }
+
+    # Files staged and then edited again (both status letters set) are the blind
+    # spot: `git diff <base>` shows the worktree, the commit takes the index.
+    # Without this guard, `git add` a bad line and edit the file back clean ships
+    # the bad blob under a green "clean" message. Only index states M/A/D/R/C count
+    # — `??` untracked files are not part of the commit at all.
+    diverged=$(git status --porcelain=v1 -uall -- '*.py' 2>/dev/null \
+        | awk 'substr($0,1,1) ~ /[MADRC]/ && substr($0,2,1) != " " { print substr($0,4) }')
+    if [ -n "$diverged" ]; then
+        echo "diff-hunk-lint: these files are staged in a different state than the working tree:" >&2
+        printf '  %s\n' "$diverged" >&2
+        echo "diff-hunk-lint: the hunk diff would describe the wrong content — re-add them (git add) and commit again." >&2
+        echo "diff-hunk-lint: fail-closed, commit blocked." >&2
+        return 1
+    fi
+
+    lint=${DIFF_HUNK_LINT:-}
+    if [ -z "$lint" ]; then
+        for cand in \
+            "$root/../agent-matrix/scripts/diff_hunk_lint.py" \
+            "$root/scripts/diff_hunk_lint.py" \
+            "${HOME:-}/Documents/Playground/agent-matrix/scripts/diff_hunk_lint.py" \
+            "${HOME:-}/.agents/coding-base/scripts/diff_hunk_lint.py"; do
+            if [ -f "$cand" ]; then
+                lint=$cand
+                break
+            fi
+        done
+    fi
+
+    if [ -z "$lint" ] || [ ! -f "$lint" ]; then
+        echo "diff-hunk-lint: lint script not found (looked at \$DIFF_HUNK_LINT, ../agent-matrix/scripts, ./scripts, ~/Documents/Playground/agent-matrix/scripts, ~/.agents/coding-base/scripts)." >&2
+        echo "diff-hunk-lint: fail-closed — commit blocked. Set DIFF_HUNK_LINT to the script path to proceed." >&2
+        return 1
+    fi
+
+    # Base ref: HEAD normally. On an unborn branch (very first commit) HEAD does
+    # not resolve, so diff against the empty tree — otherwise the gate would block
+    # the bootstrap commit of every new repository.
+    base=$(git rev-parse --verify --quiet HEAD 2>/dev/null) || base=""
+    if [ -z "$base" ]; then
+        base=$(git hash-object -t tree /dev/null) || {
+            echo "diff-hunk-lint: cannot resolve a diff base — fail-closed, commit blocked." >&2
+            return 1
+        }
+    fi
+
+    # Ask git to emit non-ASCII paths verbatim. With the default core.quotePath=true
+    # the diff header is quoted ("a/na\303\257ve.py"), the tool's parser misses it,
+    # and the file would be silently ungated.
+    _qp_n=${GIT_CONFIG_COUNT:-0}
+    export "GIT_CONFIG_KEY_$_qp_n=core.quotePath"
+    export "GIT_CONFIG_VALUE_$_qp_n=false"
+    export GIT_CONFIG_COUNT=$((_qp_n + 1))
+
+    # cron and GUI processes often lack ~/.local/bin on PATH.
+    ruff_args=()
+    if ! command -v ruff >/dev/null 2>&1 && [ -x "${HOME:-}/.local/bin/ruff" ]; then
+        ruff_args=(--ruff "${HOME:-}/.local/bin/ruff")
+    fi
+
+    if ! "$py" "$lint" --base "$base" ${ruff_args[@]+"${ruff_args[@]}"}; then
+        echo "diff-hunk-lint: gate failed (see output above) — commit blocked." >&2
+        return 1
+    fi
+    return 0
+)
+
+_diff_hunk_lint_gate || exit 1
+# <<< diff-hunk-lint <<<
+# >>> protected-tests (managed block — do not edit by hand) >>>
+# Protected-test gate — pre-commit fragment.
+#
+# Blocks a commit that touches a test listed in `configs/protected-tests.yaml`
+# (money safety, NAV accounting, risk limits, kill switch) unless the committer
+# presents a human authorization witness in the environment:
+#
+#     HUMAN_AUTHORIZATION="<why>" git commit -m "..."
+#
+# The neighbouring implementation edit and its certifying assertion are exactly
+# what this gate keeps apart. The decision itself lives in
+# `scripts/check_protected_tests.py` — this file only resolves paths and calls it,
+# so there is one place to test and one place that can be wrong.
+#
+# INSTALLABLE TWO WAYS, both supported by this same file:
+#   * copied verbatim as a hook  -> rejected commit exits 1, clean commit exits 0
+#   * inlined into a shared hook -> rejection exits 1, success FALLS THROUGH so
+#     later checks in the same hook still run (never `exit 0` mid-hook)
+#
+# Path resolution — the checker and the list are resolved as a PAIR:
+#   1. explicit env: $PROTECTED_TESTS_CHECK / $PROTECTED_TESTS_CONFIG (the
+#      missing half is derived from the given path's root)
+#   2. <repo-root>, then <repo-root>/../agent-matrix, then
+#      <home>/Documents/Playground/agent-matrix — first root holding BOTH wins
+#
+# Fail-open ONLY when no complete pair exists: the gate is wired into a
+# machine-wide hook and must not brick repositories that were never part of the
+# protected set. A pair is never half-trusted, though — an explicitly named
+# checker that does not exist fails closed rather than passing money tests.
+# Deleting the copy inside a worktree lane does not disable the gate either: the
+# canonical pair lives in the human-governed agent-matrix workspace and is still
+# found by the fallback scan.
+#
+# NO top-level `set -u` (and no top-level anything that changes shell options):
+# this file is inlined into a shared hook, so a top-level option would silently
+# apply to every check that runs after the block. The subshell owns its own
+# option state — scope it there instead.
+
+_protected_tests_gate() (
+    set -u
+    # No --diff-filter: a DELETION of a protected test is a worse edit than a
+    # modification, and a rename would slip past a filter that keeps only A/C/M/R.
+    # --no-renames makes a rename surface as D(old) + A(new), so the protected
+    # path is always visible in the list we hand to the checker.
+    staged=$(git diff --cached --name-only --no-renames 2>/dev/null) || {
+        echo "protected-tests: cannot read the index — fail-closed, commit blocked." >&2
+        return 1
+    }
+    # Nothing staged: nothing to gate. Return (not exit): a shared hook must keep
+    # running its other checks.
+    [ -z "$staged" ] && return 0
+
+    root=$(git rev-parse --show-toplevel 2>/dev/null) || {
+        echo "protected-tests: not inside a git repository — fail-closed, commit blocked." >&2
+        return 1
+    }
+    [ -n "$root" ] || {
+        echo "protected-tests: empty repository root — fail-closed, commit blocked." >&2
+        return 1
+    }
+    cd "$root" || {
+        echo "protected-tests: cannot enter repository root '$root' — fail-closed, commit blocked." >&2
+        return 1
+    }
+
+    home_dir=${HOME:-}
+    check=${PROTECTED_TESTS_CHECK:-}
+    config=${PROTECTED_TESTS_CONFIG:-}
+
+    # A half of the install may never decide anything. The checker and the list
+    # are resolved as a PAIR from the same root, so a stale or partial copy in
+    # one location cannot gate commits on a machine where the real install lives
+    # elsewhere. Explicit env overrides win and opt the caller out of the scan.
+    if [ -z "$check" ] && [ -n "$config" ]; then
+        check=$(dirname -- "$(dirname -- "$config")")/scripts/check_protected_tests.py
+    elif [ -n "$check" ] && [ -z "$config" ]; then
+        config=$(dirname -- "$(dirname -- "$check")")/configs/protected-tests.yaml
+    fi
+
+    if [ -z "$check" ]; then
+        # Candidate roots, in order: this repo, a sibling agent-matrix (the
+        # Playground layout), then the canonical install. A root only counts when
+        # BOTH halves are present.
+        for base in "$root" "$root/../agent-matrix" "$home_dir/Documents/Playground/agent-matrix"; do
+            if [ -f "$base/scripts/check_protected_tests.py" ] && [ -f "$base/configs/protected-tests.yaml" ]; then
+                check=$base/scripts/check_protected_tests.py
+                config=$base/configs/protected-tests.yaml
+                break
+            fi
+        done
+    fi
+
+    if [ -z "$check" ]; then
+        # Machine-wide hook: repositories that were never wired in must not be
+        # bricked. Not an escape hatch for the protected repos — their working
+        # install lives in the human-governed agent-matrix workspace, so deleting
+        # the copy inside a lane still falls back to it.
+        echo "protected-tests: no complete install found (needs scripts/check_protected_tests.py and configs/protected-tests.yaml) — gate inactive here." >&2
+        return 0
+    fi
+
+    if [ ! -f "$check" ]; then
+        echo "protected-tests: checker '$check' does not exist — fail-closed, commit blocked." >&2
+        echo "protected-tests: unset PROTECTED_TESTS_CHECK or point it at a real script." >&2
+        return 1
+    fi
+
+    # The checker owns the pass/block decision, including the authorization
+    # witness. A non-zero exit means "do not commit". Paths travel NUL-separated
+    # (`-z`), so names with spaces, quotes and non-ASCII bytes stay intact.
+    if ! git diff --cached --name-only --no-renames -z \
+        | PROTECTED_TESTS_CONFIG="$config" python3 "$check" --stdin0; then
+        echo "protected-tests: protected test modified without human authorization — commit blocked." >&2
+        return 1
+    fi
+    return 0
+)
+
+_protected_tests_gate || exit 1
+# <<< protected-tests <<<
