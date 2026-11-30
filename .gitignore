@@ -8,3 +8,4 @@
 # Local machine overrides & backups
 *.local.yaml
 *.bak.*
+pre-commit.bak-*
